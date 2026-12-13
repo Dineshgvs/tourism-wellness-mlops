@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.9"
+          python-version: "3.12"
       - name: Install Dependencies
         run: pip install -r tourism_project/requirements.txt
       - name: Upload Dataset to Hugging Face Hub
@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.9"
+          python-version: "3.12"
       - name: Install Dependencies
         run: pip install -r tourism_project/requirements.txt
       - name: Run Data Preparation
@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.9"
+          python-version: "3.12"
       - name: Install Dependencies
         run: pip install -r tourism_project/requirements.txt
       - name: Start MLflow Server
@@ -64,18 +64,3 @@ jobs:
           name: mlruns
           path: mlruns/
           if-no-files-found: ignore
-
-  deploy-hosting:
-    runs-on: ubuntu-22.04
-    needs: [model-training, data-prep, register-dataset]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.9"
-      - name: Install Dependencies
-        run: pip install huggingface_hub==0.25.2
-      - name: Push files to Frontend Hugging Face Space
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: python tourism_project/hosting/push_to_space.py
