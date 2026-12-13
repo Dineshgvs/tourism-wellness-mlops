@@ -1,161 +1,196 @@
-"""Model building with experiment tracking in MLflow.
+"""Train, tune and track models with MLflow, then register the best one on the Hugging Face Model Hub.
 
-Each candidate model is tuned with 5-fold stratified grid search on the training split and every
-search is logged to MLflow. The winner is chosen by cross-validated F1 on the training data (the test
-set is never used for selection), then evaluated once on the held-out test set and saved.
+Data: uses the local train/test split if prep.py has just created it, otherwise downloads it from the Hub.
+Uploads to the Hub are skipped when HF_TOKEN is not set.
 """
+import json
 import os
 
 import joblib
 import mlflow
 import mlflow.sklearn
+import numpy as np
 import pandas as pd
+import requests
 from huggingface_hub import HfApi, hf_hub_download
-from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import AdaBoostClassifier, BaggingClassifier, GradientBoostingClassifier, RandomForestClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, roc_auc_score
-from sklearn.model_selection import GridSearchCV, StratifiedKFold
+from sklearn.compose import make_column_transformer
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import (accuracy_score, classification_report, f1_score,
+                             precision_score, recall_score, roc_auc_score)
+from sklearn.model_selection import GridSearchCV
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.tree import DecisionTreeClassifier
+from xgboost import XGBClassifier
 
+RANDOM_STATE = 42
+THRESHOLD = 0.45
+TARGET = "ProdTaken"
 DATA_DIR = "tourism_project/data"
 MODEL_DIR = "tourism_project/model_building"
-TARGET = "ProdTaken"
-CATEGORICAL = ["TypeofContact", "Occupation", "Gender", "ProductPitched", "MaritalStatus", "Designation"]
-RANDOM_STATE = 42
-CV_FOLDS = 5
-EXPERIMENT_NAME = "tourism-wellness-package"
-MODEL_FILE = "best_model.joblib"
+MODEL_FILE = "best_tourism_model_v1.joblib"
+METADATA_FILE = "app_metadata.json"
 
-HF_USERNAME = os.environ.get("HF_USERNAME", "")
-HF_TOKEN = os.environ.get("HF_TOKEN")
-DATASET_REPO = f"{HF_USERNAME}/tourism-wellness-dataset"
-MODEL_REPO = f"{HF_USERNAME}/tourism-wellness-model"
-
-CANDIDATES = {
-    "LogisticRegression": (
-        LogisticRegression(max_iter=2000, class_weight="balanced"),
-        {"clf__C": [0.1, 1.0, 10.0]},
-    ),
-    "DecisionTree": (
-        DecisionTreeClassifier(class_weight="balanced", random_state=RANDOM_STATE),
-        {"clf__max_depth": [3, 5, 8, None], "clf__min_samples_leaf": [1, 5, 10]},
-    ),
-    "Bagging": (
-        BaggingClassifier(random_state=RANDOM_STATE),
-        {"clf__n_estimators": [50, 100], "clf__max_samples": [0.7, 1.0]},
-    ),
-    "RandomForest": (
-        RandomForestClassifier(class_weight="balanced_subsample", random_state=RANDOM_STATE, n_jobs=-1),
-        {"clf__n_estimators": [100, 200], "clf__max_depth": [None, 10], "clf__min_samples_leaf": [1, 3]},
-    ),
-    "AdaBoost": (
-        AdaBoostClassifier(random_state=RANDOM_STATE),
-        {"clf__n_estimators": [50, 100], "clf__learning_rate": [0.5, 1.0]},
-    ),
-    "GradientBoosting": (
-        GradientBoostingClassifier(random_state=RANDOM_STATE),
-        {"clf__n_estimators": [100, 200], "clf__learning_rate": [0.05, 0.1], "clf__max_depth": [3, 4]},
-    ),
-}
+token = os.getenv("HF_TOKEN")
+api = HfApi(token=token) if token else None
+user = api.whoami()["name"] if api is not None else None
+DATASET_REPO = f"{user}/tourism-dataset" if user else None
+MODEL_REPO = f"{user}/tourism-wellness-model" if user else None
 
 
 def load_split(name: str) -> pd.DataFrame:
-    """Use the local split if present (notebook / same runner), otherwise download it from the Hub."""
     local_path = os.path.join(DATA_DIR, f"{name}.csv")
     if os.path.exists(local_path):
         return pd.read_csv(local_path)
-    if not (HF_TOKEN and HF_USERNAME):
-        raise FileNotFoundError(f"{local_path} not found and no Hugging Face credentials to download it.")
-    path = hf_hub_download(
-        repo_id=DATASET_REPO, repo_type="dataset", filename=f"processed/{name}.csv", token=HF_TOKEN
-    )
-    return pd.read_csv(path)
+    if DATASET_REPO is None:
+        raise FileNotFoundError(f"{local_path} not found and HF_TOKEN is not set. Run prep.py first.")
+    return pd.read_csv(hf_hub_download(DATASET_REPO, f"{name}.csv", repo_type="dataset", token=token))
 
 
-def evaluate(model, X, y) -> dict:
-    pred = model.predict(X)
+# ------------------------------------------------------------------ data
+train_df = load_split("train")
+test_df = load_split("test")
+
+numeric_features = ["Age", "CityTier", "NumberOfPersonVisiting", "PreferredPropertyStar",
+                    "NumberOfTrips", "Passport", "OwnCar", "NumberOfChildrenVisiting",
+                    "MonthlyIncome", "PitchSatisfactionScore", "NumberOfFollowups", "DurationOfPitch"]
+categorical_features = ["TypeofContact", "Occupation", "Gender", "MaritalStatus",
+                        "Designation", "ProductPitched"]
+
+X_train, y_train = train_df[numeric_features + categorical_features], train_df[TARGET]
+X_test, y_test = test_df[numeric_features + categorical_features], test_df[TARGET]
+
+scale_pos_weight = (y_train == 0).sum() / (y_train == 1).sum()
+print(f"Train rows: {len(X_train)} | Test rows: {len(X_test)} | scale_pos_weight = {scale_pos_weight:.2f}")
+
+# ------------------------------------------------------------------ preprocessing
+preprocessor = make_column_transformer(
+    (Pipeline([("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())]), numeric_features),
+    (Pipeline([("imputer", SimpleImputer(strategy="most_frequent")),
+               ("onehot", OneHotEncoder(handle_unknown="ignore"))]), categorical_features),
+)
+
+# ------------------------------------------------------------------ models + grids
+candidates = {
+    "DecisionTree": (
+        DecisionTreeClassifier(class_weight="balanced", random_state=RANDOM_STATE),
+        {"model__max_depth": [4, 6, 8, 12], "model__min_samples_leaf": [5, 10, 20]},
+    ),
+    "RandomForest": (
+        RandomForestClassifier(class_weight="balanced", random_state=RANDOM_STATE, n_jobs=-1),
+        {"model__n_estimators": [100, 200], "model__max_depth": [8, 12, None],
+         "model__min_samples_leaf": [1, 3]},
+    ),
+    "GradientBoosting": (
+        GradientBoostingClassifier(random_state=RANDOM_STATE),
+        {"model__n_estimators": [100, 200], "model__learning_rate": [0.05, 0.1],
+         "model__max_depth": [3, 4], "model__subsample": [0.8]},
+    ),
+    "XGBoost": (
+        XGBClassifier(scale_pos_weight=scale_pos_weight, random_state=RANDOM_STATE,
+                      eval_metric="logloss", n_jobs=-1),
+        {"model__n_estimators": [100, 200], "model__max_depth": [4, 6],
+         "model__learning_rate": [0.05, 0.1], "model__colsample_bytree": [0.6, 0.8]},
+    ),
+}
+
+# ------------------------------------------------------------------ MLflow
+tracking_uri = os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5000")
+try:
+    requests.get(tracking_uri, timeout=3)
+except Exception:
+    print("MLflow server not reachable, falling back to a local file store.")
+    tracking_uri = "file:./mlruns"
+mlflow.set_tracking_uri(tracking_uri)
+mlflow.set_experiment("tourism-wellness-package")
+print("MLflow tracking URI:", tracking_uri)
+
+
+def evaluate(model, X, y):
     proba = model.predict_proba(X)[:, 1]
+    pred = (proba >= THRESHOLD).astype(int)
     return {
         "accuracy": accuracy_score(y, pred),
         "precision": precision_score(y, pred, zero_division=0),
-        "recall": recall_score(y, pred, zero_division=0),
-        "f1": f1_score(y, pred, zero_division=0),
+        "recall": recall_score(y, pred),
+        "f1": f1_score(y, pred),
         "roc_auc": roc_auc_score(y, proba),
     }
 
 
-def main():
-    os.makedirs(MODEL_DIR, exist_ok=True)
-    train = load_split("train")
-    test = load_split("test")
-    X_train, y_train = train.drop(columns=[TARGET]), train[TARGET]
-    X_test, y_test = test.drop(columns=[TARGET]), test[TARGET]
-    numeric_cols = [c for c in X_train.columns if c not in CATEGORICAL]
+os.makedirs(MODEL_DIR, exist_ok=True)
+results, fitted = [], {}
+for name, (clf, grid) in candidates.items():
+    pipe = Pipeline([("prep", preprocessor), ("model", clf)])
+    with mlflow.start_run(run_name=name):
+        search = GridSearchCV(pipe, grid, cv=3, scoring="f1", n_jobs=-1)
+        search.fit(X_train, y_train)
 
-    preprocessor = ColumnTransformer([
-        ("cat", OneHotEncoder(handle_unknown="ignore"), CATEGORICAL),
-        ("num", StandardScaler(), numeric_cols),
-    ])
-    cv = StratifiedKFold(n_splits=CV_FOLDS, shuffle=True, random_state=RANDOM_STATE)
-    mlflow.set_experiment(EXPERIMENT_NAME)
+        # one nested run per hyper-parameter combination
+        cv = search.cv_results_
+        for i, params in enumerate(cv["params"]):
+            with mlflow.start_run(run_name=f"{name}_cfg{i}", nested=True):
+                mlflow.log_params({k.replace("model__", ""): v for k, v in params.items()})
+                mlflow.log_metric("cv_mean_f1", cv["mean_test_score"][i])
+                mlflow.log_metric("cv_std_f1", cv["std_test_score"][i])
 
-    rows, fitted = [], {}
-    for name, (estimator, grid) in CANDIDATES.items():
-        pipe = Pipeline([("prep", preprocessor), ("clf", estimator)])
-        search = GridSearchCV(pipe, grid, scoring="f1", cv=cv, n_jobs=-1, refit=True)
-        with mlflow.start_run(run_name=name):
-            search.fit(X_train, y_train)
-            best = search.best_estimator_
-            test_metrics = evaluate(best, X_test, y_test)
+        best = search.best_estimator_
+        tr, te = evaluate(best, X_train, y_train), evaluate(best, X_test, y_test)
+        mlflow.log_params({k.replace("model__", "best_"): v for k, v in search.best_params_.items()})
+        mlflow.log_param("threshold", THRESHOLD)
+        mlflow.log_metric("cv_best_f1", search.best_score_)
+        mlflow.log_metrics({f"train_{k}": v for k, v in tr.items()})
+        mlflow.log_metrics({f"test_{k}": v for k, v in te.items()})
 
-            mlflow.log_param("model_family", name)
-            mlflow.log_params({k: str(v) for k, v in search.best_params_.items()})
-            mlflow.log_param("cv_folds", CV_FOLDS)
-            mlflow.log_metric("cv_f1", search.best_score_)
-            mlflow.log_metrics({f"test_{k}": v for k, v in test_metrics.items()})
-            mlflow.sklearn.log_model(best, artifact_path="model")
+    fitted[name] = (best, search.best_score_, search.best_params_)
+    results.append({"model": name, "cv_f1": search.best_score_,
+                    **{f"train_{k}": v for k, v in tr.items()},
+                    **{f"test_{k}": v for k, v in te.items()}})
+    print(f"{name:17s} cv_f1={search.best_score_:.3f} | test recall={te['recall']:.3f} "
+          f"f1={te['f1']:.3f} auc={te['roc_auc']:.3f}")
 
-        fitted[name] = best
-        rows.append({"model": name, "cv_f1": search.best_score_, **test_metrics})
-        print(f"{name:18s} cv_f1={search.best_score_:.3f} test_f1={test_metrics['f1']:.3f} "
-              f"test_roc_auc={test_metrics['roc_auc']:.3f}")
+results_df = pd.DataFrame(results).sort_values("cv_f1", ascending=False)
+results_df.to_csv(os.path.join(MODEL_DIR, "model_comparison.csv"), index=False)
+print("\nModel comparison:")
+print(results_df.round(3).to_string(index=False))
 
-    comparison = pd.DataFrame(rows).sort_values("cv_f1", ascending=False).reset_index(drop=True)
-    comparison.round(4).to_csv(os.path.join(MODEL_DIR, "model_comparison.csv"), index=False)
+# ------------------------------------------------------------------ pick + register best model
+best_name = results_df.iloc[0]["model"]
+best_model, best_cv, best_params = fitted[best_name]
+print(f"\nBest model (highest cross-validated F1): {best_name}")
 
-    best_name = comparison.loc[0, "model"]
-    best_model = fitted[best_name]
-    best_metrics = comparison.loc[0].drop(["model", "cv_f1"]).to_dict()
-    joblib.dump(best_model, os.path.join(MODEL_DIR, MODEL_FILE))
+y_pred = (best_model.predict_proba(X_test)[:, 1] >= THRESHOLD).astype(int)
+print(classification_report(y_test, y_pred, target_names=["No purchase", "Purchase"]))
 
-    with mlflow.start_run(run_name="best-model-selection"):
-        mlflow.log_param("selected_model", best_name)
-        mlflow.log_metrics({f"test_{k}": v for k, v in best_metrics.items()})
-        mlflow.log_artifact(os.path.join(MODEL_DIR, "model_comparison.csv"))
+with mlflow.start_run(run_name=f"best_model_{best_name}"):
+    mlflow.log_param("model_family", best_name)
+    mlflow.log_params({k.replace("model__", "best_"): v for k, v in best_params.items()})
+    mlflow.log_param("threshold", THRESHOLD)
+    mlflow.log_metrics({f"test_{k}": v for k, v in evaluate(best_model, X_test, y_test).items()})
+    mlflow.sklearn.log_model(best_model, artifact_path="model", serialization_format="cloudpickle")
 
-    print("\nModel comparison (sorted by CV F1):")
-    print(comparison.round(4).to_string(index=False))
-    print(f"\nSelected model: {best_name}")
-    print(f"Saved to {os.path.join(MODEL_DIR, MODEL_FILE)}")
+model_path = os.path.join(MODEL_DIR, MODEL_FILE)
+joblib.dump(best_model, model_path)
 
-    if HF_TOKEN and HF_USERNAME:
-        api = HfApi(token=HF_TOKEN)
-        api.create_repo(repo_id=MODEL_REPO, repo_type="model", exist_ok=True)
-        for fname in [MODEL_FILE, "model_comparison.csv"]:
-            api.upload_file(
-                path_or_fileobj=os.path.join(MODEL_DIR, fname),
-                path_in_repo=fname,
-                repo_id=MODEL_REPO,
-                repo_type="model",
-                commit_message=f"Register {best_name} model",
-            )
-        print(f"Model registered at https://huggingface.co/{MODEL_REPO}")
-    else:
-        print("HF_TOKEN / HF_USERNAME not set - skipping model upload to the Hugging Face Hub.")
+# metadata consumed by the Streamlit app (input options and numeric ranges)
+full = pd.concat([X_train, X_test])
+metadata = {
+    "threshold": THRESHOLD,
+    "model_family": best_name,
+    "categorical": {c: sorted(full[c].dropna().unique().tolist()) for c in categorical_features},
+    "numeric": {c: {"min": float(full[c].min()), "max": float(full[c].max()),
+                    "median": float(full[c].median()),
+                    "is_int": bool((full[c].dropna() % 1 == 0).all())} for c in numeric_features},
+}
+metadata_path = os.path.join(MODEL_DIR, METADATA_FILE)
+with open(metadata_path, "w") as f:
+    json.dump(metadata, f, indent=2)
 
-
-if __name__ == "__main__":
-    main()
+if api is not None:
+    api.create_repo(repo_id=MODEL_REPO, repo_type="model", private=False, exist_ok=True)
+    for local, remote in [(model_path, MODEL_FILE), (metadata_path, METADATA_FILE)]:
+        api.upload_file(path_or_fileobj=local, path_in_repo=remote, repo_id=MODEL_REPO, repo_type="model")
+    print(f"Registered model at https://huggingface.co/{MODEL_REPO}")
+else:
+    print("HF_TOKEN not set - model saved locally, skipping upload to the Hugging Face Hub.")
