@@ -3,11 +3,8 @@ name: Tourism Project Pipeline
 on:
   push:
     branches:
-      - main  # Automatically triggers on push to the main branch
-  workflow_dispatch:  # Allows manual runs from the Actions tab
-
-env:
-  HF_USERNAME: ${{ vars.HF_USERNAME }}  # Repository variable: your Hugging Face username
+      - main
+  workflow_dispatch:
 
 jobs:
 
@@ -20,10 +17,10 @@ jobs:
           python-version: "3.12"
       - name: Install Dependencies
         run: pip install -r tourism_project/requirements.txt
-      - name: Upload Dataset to Hugging Face Hub
+      - name: Register Dataset on Hugging Face Hub
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: python tourism_project/data/register_data.py
+        run: python tourism_project/data/data_register.py
 
   data-prep:
     needs: register-dataset
@@ -38,7 +35,7 @@ jobs:
       - name: Run Data Preparation
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        run: python tourism_project/data/prep_data.py
+        run: python tourism_project/data/prep.py
 
   model-training:
     needs: data-prep
@@ -52,15 +49,9 @@ jobs:
         run: pip install -r tourism_project/requirements.txt
       - name: Start MLflow Server
         run: |
-          nohup mlflow ui --host 0.0.0.0 --port 5000 > mlflow_ui.log 2>&1 &  # Run MLflow UI in the background
-          sleep 5  # Wait for a moment to let the server start
+          nohup mlflow ui --host 0.0.0.0 --port 5000 > mlflow_ui.log 2>&1 &
+          sleep 5
       - name: Model Building
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python tourism_project/model_building/train.py
-      - name: Upload MLflow Runs
-        uses: actions/upload-artifact@v4
-        with:
-          name: mlruns
-          path: mlruns/
-          if-no-files-found: ignore
