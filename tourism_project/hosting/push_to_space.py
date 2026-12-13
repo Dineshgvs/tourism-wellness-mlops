@@ -12,7 +12,7 @@ if not (HF_TOKEN and HF_USERNAME):
     print("HF_TOKEN / HF_USERNAME not set - skipping deployment to Hugging Face Spaces.")
 else:
     api = HfApi(token=HF_TOKEN)
-    api.create_repo(repo_id=SPACE_REPO, repo_type="space", space_sdk="docker", exist_ok=True)
+    api.create_repo(repo_id=SPACE_REPO, repo_type="space", space_sdk="streamlit", exist_ok=True)
     api.upload_folder(
         folder_path=DEPLOY_DIR,
         repo_id=SPACE_REPO,
