@@ -3,8 +3,9 @@ title: Wellness Tourism Package Predictor
 emoji: 🧭
 colorFrom: blue
 colorTo: green
-sdk: docker
-app_port: 8501
+sdk: streamlit
+sdk_version: 1.40.2
+app_file: app.py
 pinned: false
 ---
 
